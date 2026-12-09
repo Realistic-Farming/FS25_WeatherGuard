@@ -84,23 +84,45 @@ WeatherGuard.CLIMATE = {
 -- spring 12, summer 22, autumn 10, winter 2 (degrees C)
 WeatherGuard.SEASON_TEMP = { 12, 22, 10, 2 }
 
--- Humidity closed form (WG-12). The engine produces no humidity anywhere
--- (certified by absence at two roots), so this mod owns the model.
--- TAU is the drying clock constant in minutes; WET is the saturated value
--- while precipitating; FLOOR is the ruled 0.5 default. BASELINE is the
--- per-season dry-end vapour-pressure fraction [spring, summer, autumn,
--- winter]. These are the SHIP numbers, not placeholders; they later ride the
--- difficulty spine (AWAITING THE SPINE, dial route named in the SDS).
-WeatherGuard.HUMIDITY_TAU       = 480
-WeatherGuard.HUMIDITY_WET       = 0.98
-WeatherGuard.HUMIDITY_FLOOR     = 0.5
-WeatherGuard.HUMIDITY_BASELINE  = { 0.70, 0.55, 0.75, 0.80 }
-
--- esat(T): saturation vapour pressure, the exponential Magnus form that is the
--- closed form's core (SDS v1.3 5b, verbatim).
-local function esat(T)
-    return 6.1078 * math.exp(17.27 * T / (237.3 + T))
-end
+-- Humidity (WG-A1). The engine produces no humidity anywhere (certified by
+-- absence at two roots), so this mod owns the model: relative humidity of a
+-- reference climate by month and game hour, raised after rain by the engine's
+-- rain clock, and near saturation while rain, snow or hail falls. It reads no
+-- temperature, so a mod that writes the temperatures does not change it.
+--
+-- HUMIDITY_DRY[period][i]: percent at hour HUMIDITY_HOURS[i], period 1 = first
+-- spring month. Reference: Peoria IL, hourly means of the ERA5 reanalysis
+-- 1991-2020, moved through the NOAA NCEI 06:00 and 12:00 values, with the base
+-- maps' own rain taken out, so that the base maps' monthly means are the
+-- reference's. tools/test/lua/wg_a1_fixture/reference.lua holds the reference.
+-- LIFT and TAU (game minutes): the real rise after rain, about 20 points after
+-- one hour and 8 after ten. WET is the value while it falls: air in rain or
+-- snow is mostly not saturated (station medians 81 to 93 percent). CAP bounds the
+-- hours after rain (a clear night then can come near saturation). FLOOR is the
+-- ruled 0.5 default.
+WeatherGuard.HUMIDITY_HOURS = { 0, 3, 6, 9, 12, 15, 18, 21 }
+WeatherGuard.HUMIDITY_DRY = {
+    { 68, 70, 73, 61, 49, 45, 55, 62 },
+    { 62, 66, 69, 55, 42, 39, 48, 57 },
+    { 66, 69, 72, 56, 44, 42, 51, 60 },
+    { 69, 73, 74, 57, 46, 44, 53, 63 },
+    { 72, 78, 79, 60, 47, 45, 53, 65 },
+    { 74, 80, 82, 64, 50, 47, 57, 68 },
+    { 74, 78, 81, 64, 48, 46, 56, 65 },
+    { 72, 75, 78, 64, 48, 45, 53, 62 },
+    { 72, 75, 76, 68, 57, 54, 63, 67 },
+    { 72, 73, 75, 71, 59, 58, 68, 72 },
+    { 68, 69, 71, 67, 58, 57, 67, 69 },
+    { 69, 71, 72, 66, 53, 50, 62, 67 },
+}
+WeatherGuard.HUMIDITY_LIFT  = 0.20
+WeatherGuard.HUMIDITY_TAU   = 660
+WeatherGuard.HUMIDITY_WET   = 0.90
+WeatherGuard.HUMIDITY_CAP   = 0.98
+WeatherGuard.HUMIDITY_FLOOR = 0.5
+-- The engine's own test for rain, snow and hail (Weather:getIsRaining and its
+-- two siblings): a fall scale above this. The same test resets its rain clock.
+WeatherGuard.FALL_SCALE     = 0.05
 
 -- The native forecast horizon, confirmed twice from opposite directions:
 --   source      - RW's fill loop is `lastItem.startDay < currentMonotonicDay + 9`
@@ -155,6 +177,38 @@ local function tryCall(obj, methodName, ...)
         return nil
     end
     return a, b
+end
+
+local function isNumber(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+-- Does one weather variation rain, snow or hail? A dry variation carries a rain
+-- table too, with all scales at 0: only the scales say what falls.
+local function falls(variation)
+    local rain = type(variation.rain) == "table" and variation.rain or {}
+    local limit = WeatherGuard.FALL_SCALE
+    return (rain.rainfallScale or 0) > limit or (rain.snowfallScale or 0) > limit
+        or (rain.hailfallScale or 0) > limit
+end
+
+-- The period's dry-air humidity in percent at a game hour (0 to 24), linear
+-- between the table's hours. After 21:00 it runs back to the same period's 00:00.
+local function dryAt(row, hour)
+    local hours = WeatherGuard.HUMIDITY_HOURS
+    local i = #hours
+    while i > 1 and hour < hours[i] do
+        i = i - 1
+    end
+    local from, to, nextHour = row[i], row[i + 1] or row[1], hours[i + 1] or 24
+    return from + (to - from) * (hour - hours[i]) / (nextHour - hours[i])
+end
+
+-- Relative humidity of dry weather: the dry level, raised by the rain clock's
+-- term (1 just after rain, 0 long after), never above the cap.
+local function dryHumidity(percent, minutesSinceRain)
+    local lift = WeatherGuard.HUMIDITY_LIFT * math.exp(-minutesSinceRain / WeatherGuard.HUMIDITY_TAU)
+    return math.min(WeatherGuard.HUMIDITY_CAP, percent / 100 + lift)
 end
 
 -- =========================================================
@@ -315,13 +369,14 @@ function WeatherGuard:getForecastTemperature(daysAhead)
 end
 
 --- Forward humidity, the day's MINIMUM: the drying window.
---- Evaluates the same closed form as the current read, but with the forecast
---- day's OWN temperatures from WeatherForecast:getDailyForecast (endpoints at
---- that day's (high+low)/2, denominator at that day's highTemperature, where
---- humidity is lowest). Returns a BARE NUMBER or NIL, never a sentinel: nil for
---- daysAhead < 0, nil past the measured horizon, nil on an unreadable read.
---- There is no defaulted companion on this getter; nil IS the absent signal.
----@param daysAhead number  0 = today.
+--- The current read's form on that day: the driest hour of the day that each dry
+--- forecast slot covers, with the day's own period. A slot that rains, snows or
+--- hails reads the wet value, so a day with one never reads above it. The rain
+--- clock is today's. The engine drops a slot once it is over, so day 0 is the
+--- rest of today's slots.
+--- Returns a BARE NUMBER or NIL, never a sentinel: nil for daysAhead < 0, nil past
+--- the filled horizon, nil on an unreadable read. nil IS the absent signal.
+---@param daysAhead number  0 = today. Fractional days are floored.
 ---@return number|nil  humidity, or nil past the filled horizon (the honest edge)
 function WeatherGuard:getForecastHumidity(daysAhead)
     local env     = self:_env()
@@ -333,58 +388,74 @@ function WeatherGuard:getForecastHumidity(daysAhead)
     if daysAhead < 0 then
         return nil
     end
+    daysAhead = math.floor(daysAhead)
 
     local horizon = self:getForecastHorizonDays()
     if horizon ~= nil and daysAhead > horizon then
         return nil
     end
 
-    local forecast = weather.forecast
-    if forecast == nil or type(forecast.getDailyForecast) ~= "function" then
-        return nil
-    end
-
-    local ok, daily = pcall(forecast.getDailyForecast, forecast, daysAhead)
-    if not ok or type(daily) ~= "table" then
-        return nil
-    end
-
-    -- An uncovered day returns -math.huge / math.huge sentinels in a
-    -- normal-looking table (certified, WeatherForecast.lua:67-131). Never pass
-    -- them through unguarded.
-    local high = daily.highTemperature
-    local low  = daily.lowTemperature
-    if type(high) ~= "number" or type(low) ~= "number" then
-        return nil
-    end
-    if high == math.huge or high == -math.huge or low == math.huge or low == -math.huge then
-        return nil
-    end
-
-    local baseline = WeatherGuard.HUMIDITY_BASELINE[env.currentSeason]
-    if baseline == nil then
-        return nil
-    end
-
-    local tMean    = (high + low) * 0.5
-    local esatMean = esat(tMean)
-    local eWet     = WeatherGuard.HUMIDITY_WET * esatMean
-    local eDry     = baseline * esatMean
-
-    -- The blend still rides the engine's rain clock (the same closed form); an
-    -- unreadable clock is the honest nil, never a silent dry read.
+    local items = weather.forecastItems
     local minutesSinceRain = tryCall(weather, "getTimeSinceLastRain")
-    if type(minutesSinceRain) ~= "number" then
+    if type(items) ~= "table" or not isNumber(minutesSinceRain) then
         return nil
     end
-    local e    = eDry + (eWet - eDry) * math.exp(-minutesSinceRain / WeatherGuard.HUMIDITY_TAU)
 
-    -- Humidity falls as temperature rises, so the day's minimum (the drying
-    -- window) sits at the day's high temperature.
-    local humidity = e / esat(high)
-    if humidity < 0 then humidity = 0 end
-    if humidity > 1 then humidity = 1 end
-    return humidity
+    local day = (env.currentMonotonicDay or 0) + daysAhead
+    local period
+    if env.visualPeriodLocked then
+        period = env.currentVisualPeriod
+    else
+        period = tryCall(env, "getPeriodFromDay", day)
+    end
+    local row = period ~= nil and WeatherGuard.HUMIDITY_DRY[period] or nil
+    if row == nil then
+        return nil
+    end
+
+    local driest, wet, reach = nil, false, 0
+    for _, item in ipairs(items) do
+        if isNumber(item.startDay) and isNumber(item.startDayTime) and isNumber(item.duration) then
+            -- The part of the slot inside the day, in hours of that day.
+            local start  = (item.startDay - day) * 24 + item.startDayTime / 3600000
+            local first  = math.max(0, start)
+            local last   = math.min(24, start + item.duration / 3600000)
+            if last > first then
+                reach = math.max(reach, last)
+                local variation = tryCall(weather, "getForecastInstanceVariation", item)
+                if type(variation) ~= "table" then
+                    return nil
+                end
+                if falls(variation) then
+                    wet = true
+                else
+                    -- The level is linear between the table's hours, so its low
+                    -- point is at an end of the covered span or at a table hour.
+                    local low = math.min(dryAt(row, first), dryAt(row, last))
+                    for i, hour in ipairs(WeatherGuard.HUMIDITY_HOURS) do
+                        if hour > first and hour < last and row[i] < low then
+                            low = row[i]
+                        end
+                    end
+                    if driest == nil or low < driest then driest = low end
+                end
+            end
+        end
+    end
+
+    -- The last day of the filled forecast often stops in the night or the morning.
+    -- Its values there are not the day's minimum, so that day is past the edge.
+    if reach < 15 then
+        return nil
+    end
+    if driest == nil then
+        return WeatherGuard.HUMIDITY_WET   -- every slot of the day rains, snows or hails
+    end
+    local lowest = dryHumidity(driest, minutesSinceRain)
+    if wet then
+        return math.min(lowest, WeatherGuard.HUMIDITY_WET)
+    end
+    return lowest
 end
 
 --- The active weather-mode dial.
@@ -662,19 +733,14 @@ function WeatherGuard:_currentTemperature()
     return v
 end
 
---- The closed-form humidity model (WG-12). Nothing in FS25 produces humidity
---- (certified by absence at two roots), so every probe fell through to the ruled
---- 0.5 default since the mod shipped, and SoilFertilizer's hay-drying ceiling
---- was collapsing a two-dimensional table to one row. This replaces the old
---- multi-source probe (RealisticWeather-first) with a stateless closed form on
---- the engine's own rain clock:
----   esat(T) = 6.1078 * exp(17.27 * T / (237.3 + T))
----   eWet = 0.98 * esat(T_mean),  eDry = baseline(season) * esat(T_mean)
----   e    = eDry + (eWet - eDry) * exp(-t / tau),  t = minutes since last rain
----   humidity = clamp(e / esat(T_current), 0, 1)
---- While precipitating the air is saturated, 0.98 flat. humidityDefaulted goes
---- true exactly when the form cannot evaluate (nil rain clock, nil temperature,
---- unreadable season); it is no longer permanently true.
+--- The humidity model (WG-A1). A stateless read of the engine's month, game time,
+--- rain, snow and hail, and rain clock:
+---   something falls:  0.90
+---   else:             min(0.98, DRY[period](hour) + 0.20 * exp(-t / 660))
+--- t = game minutes since the last rain, snow or hail. The period is the visual
+--- one: with a locked visual month the engine draws that month's weather. No
+--- temperature is read. humidityDefaulted goes true exactly when the form cannot
+--- evaluate (unreadable period, day time or rain clock).
 ---@return number humidity, boolean defaulted
 function WeatherGuard:_humidity()
     local env     = self:_env()
@@ -683,61 +749,60 @@ function WeatherGuard:_humidity()
         return WeatherGuard.HUMIDITY_FLOOR, true
     end
 
-    -- The rain gate: while precipitating the air is saturated, 0.98 flat.
+    -- The wet gate, on the engine's own tests.
     local isRaining = tryCall(weather, "getIsRaining")
     if isRaining == nil then
         local rainScale = tryCall(weather, "getRainFallScale")
-        if type(rainScale) == "number" then
-            isRaining = rainScale > 0
-        end
+        isRaining = type(rainScale) == "number" and rainScale > WeatherGuard.FALL_SCALE
     end
-    if isRaining then
+    local isSnowing = tryCall(weather, "getIsSnowing")
+    if isSnowing == nil then
+        local snowScale = tryCall(weather, "getSnowFallScale")
+        isSnowing = type(snowScale) == "number" and snowScale > WeatherGuard.FALL_SCALE
+    end
+    local isHailing = tryCall(weather, "getIsHailing")
+    if isHailing == nil then
+        local hailScale = tryCall(weather, "getHailFallScale")
+        isHailing = type(hailScale) == "number" and hailScale > WeatherGuard.FALL_SCALE
+    end
+    if isRaining or isSnowing or isHailing then
         return WeatherGuard.HUMIDITY_WET, false
     end
 
-    -- Season baseline: spring 0.70, summer 0.55, autumn 0.75, winter 0.80.
-    local baseline = WeatherGuard.HUMIDITY_BASELINE[env.currentSeason]
-    if baseline == nil then
+    local function floor(what)
         WGLogger.warnOnce("humidity",
-            "getCurrentSky: unreadable season; reporting the ruled 0.5 floor with humidityDefaulted=true")
+            "getCurrentSky: unreadable %s; reporting the ruled 0.5 floor with humidityDefaulted=true", what)
         return WeatherGuard.HUMIDITY_FLOOR, true
     end
 
-    -- Day's MEAN temperature: the midpoint of the current-day rolling pair. It
-    -- can never answer a forecast day, which is why the forecast getter reads
-    -- the forecast object instead.
-    local tMin, tMax = tryCall(weather, "getCurrentMinMaxTemperatures")
-    if type(tMin) ~= "number" or type(tMax) ~= "number" then
-        WGLogger.warnOnce("humidity",
-            "getCurrentSky: unreadable day mean temperature; reporting the ruled 0.5 floor with humidityDefaulted=true")
-        return WeatherGuard.HUMIDITY_FLOOR, true
+    local percent = self:_humidityDryLevel()
+    if percent == nil then
+        return floor("month or day time")
     end
-    local tMean = (tMin + tMax) * 0.5
 
-    -- The engine's own rain clock, in minutes.
+    -- The engine's own rain clock, in game minutes.
     local minutesSinceRain = tryCall(weather, "getTimeSinceLastRain")
-    if type(minutesSinceRain) ~= "number" then
-        WGLogger.warnOnce("humidity",
-            "getCurrentSky: unreadable rain clock; reporting the ruled 0.5 floor with humidityDefaulted=true")
-        return WeatherGuard.HUMIDITY_FLOOR, true
+    if not isNumber(minutesSinceRain) then
+        return floor("rain clock")
     end
 
-    -- Current temperature for the saturation denominator.
-    local tCurrent = self:_currentTemperature()
-    if type(tCurrent) ~= "number" then
-        WGLogger.warnOnce("humidity",
-            "getCurrentSky: unreadable current temperature; reporting the ruled 0.5 floor with humidityDefaulted=true")
-        return WeatherGuard.HUMIDITY_FLOOR, true
-    end
+    return dryHumidity(percent, minutesSinceRain), false
+end
 
-    local esatMean     = esat(tMean)
-    local eWet         = WeatherGuard.HUMIDITY_WET * esatMean
-    local eDry         = baseline * esatMean
-    local e            = eDry + (eWet - eDry) * math.exp(-minutesSinceRain / WeatherGuard.HUMIDITY_TAU)
-    local humidity     = e / esat(tCurrent)
-    if humidity < 0 then humidity = 0 end
-    if humidity > 1 then humidity = 1 end
-    return humidity, false
+--- The dry level in percent for the month and hour in force now, or nil.
+---@return number|nil percent, number|nil period, number|nil hour
+function WeatherGuard:_humidityDryLevel()
+    local env = self:_env()
+    if env == nil then
+        return nil
+    end
+    local period = env.currentVisualPeriod or env.currentPeriod
+    local row = period ~= nil and WeatherGuard.HUMIDITY_DRY[period] or nil
+    if row == nil or not isNumber(env.dayTime) then
+        return nil
+    end
+    local hour = (env.dayTime / 3600000) % 24
+    return dryAt(row, hour), period, hour
 end
 
 --- Order two calendar points. Deliberately compares (day, time) as a PAIR rather
@@ -1108,6 +1173,11 @@ function WeatherGuard:consoleCommandStatus()
             sky.humidityDefaulted and " (defaulted)" or "",
             tostring(sky.weatherType), tostring(sky.weatherTypeId)))
     end
+
+    local percent, period, hour = self:_humidityDryLevel()
+    table.insert(lines, string.format("  humidity dry level=%s for period %s at hour %s",
+        percent ~= nil and string.format("%.1f%%", percent) or "nil", tostring(period),
+        hour ~= nil and string.format("%.2f", hour) or "nil"))
 
     local rain = {}
     for d = 0, 4 do
