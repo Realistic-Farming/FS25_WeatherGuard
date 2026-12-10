@@ -1469,6 +1469,13 @@ function WeatherGuard:consoleCommandStatus()
     end
     table.insert(lines, "  forecast day: " .. table.concat(dayRead, " "))
 
+    local dro = self:getDroughtOutlook()
+    if type(dro) == "table" then
+        table.insert(lines, string.format("  dry spell: %s run=%.1fh (back=%s ahead=%s days) threshold=%s days severity=%.2f",
+            tostring(dro.isDrySpell), dro.dryHours or 0, tostring(dro.daysBack), tostring(dro.daysAhead),
+            tostring(dro.thresholdDays), dro.severity or 0))
+    end
+
     return table.concat(lines, "\n")
 end
 
