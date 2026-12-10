@@ -170,6 +170,10 @@ do
   near("C4 raining now: 0 days ahead", o2 and o2.daysAhead, 0)
   near("C5 raining now: dry run 0", o2 and o2.dryDays, 0)
   T.eq("C6 raining now: no dry spell", o2 and o2.isDrySpell, false)
+  -- Raining now with a stale clock: the run is 0.
+  local o2b = outlook({ dpm = 1, nowHour = 3, sinceRain = 20 * 60, specs = { { 0, 0, 6, 0.4 }, { 0, 6, 18, 0.0 } } })
+  T.eq("C6b raining now, stale clock of 20 h: no dry spell", o2b and o2b.isDrySpell, false)
+  near("C6c dry run 0", o2b and o2b.dryDays, 0)
   -- The 0.1 line: above is rain, at 0.1 is dry.
   local o3 = outlook({ dpm = 30, nowHour = 0, sinceRain = 0, specs = { { 0, 0, 24, 0.1 }, { 1, 0, 24, 0.11 } } })
   near("C7 a scale of 0.1 is dry, 0.11 is rain: one day ahead", o3 and o3.daysAhead, 1)
@@ -195,13 +199,17 @@ do
   T.eq("D2 daysBack is nil when the clock is unreadable", o and o.daysBack, nil)
   near("D3 the forecast part still counts", o and o.daysAhead, 1)
   T.eq("D4 a day of dry forecast is a spell at 1 day a month", o and o.isDrySpell, true)
-  -- Forecast items unreadable: no outlook can be built.
-  local o2 = outlook({ dpm = 1, nowHour = 0, sinceRain = 99999, dropItems = true })
-  T.eq("D5 no forecast items: neutral, no dry spell", o2 and o2.isDrySpell, false)
-  near("D6 neutral dryDays 0", o2 and o2.dryDays, 0)
-  -- An item with an unreadable rain scale: neutral, not dry.
-  local o3 = outlook({ dpm = 1, nowHour = 0, sinceRain = 99999, dropVariation = true, specs = { { 0, 0, 24, 0.0 } } })
-  T.eq("D7 unreadable rain scale: neutral", o3 and o3.isDrySpell, false)
+  -- Forecast items unreadable: the engine clock still counts, the ahead part is nil.
+  local o2 = outlook({ dpm = 1, nowHour = 0, sinceRain = 15 * 60, dropItems = true })
+  T.eq("D5 no forecast items: the clock alone (15 h) is a dry spell at 1 day a month", o2 and o2.isDrySpell, true)
+  T.eq("D6 daysAhead is nil", o2 and o2.daysAhead, nil)
+  -- An item with an unreadable rain scale: same.
+  local o3 = outlook({ dpm = 1, nowHour = 0, sinceRain = 5 * 60, dropVariation = true, specs = { { 0, 0, 24, 0.0 } } })
+  T.eq("D7 unreadable rain scale: 5 h of clock alone is not a spell, and not a made-up dry day", o3 and o3.isDrySpell, false)
+  -- Neither readable: neutral.
+  local o3b = outlook({ dpm = 1, nowHour = 0, dropRainClock = true, dropItems = true })
+  T.eq("D7b nothing readable: neutral", o3b and o3b.isDrySpell, false)
+  near("D7c neutral dryHours 0", o3b and o3b.dryHours, 0)
   -- No month length.
   local wg, env = newWorld({ nowHour = 0, sinceRain = 99999, specs = { { 0, 0, 24, 0.0 } } })
   env.daysPerPeriod = nil

@@ -774,7 +774,7 @@ function WeatherGuard:getClimate(season)
 end
 
 --- Drought/dry-stretch outlook.
----@return table { isDrySpell, severity, dryDays, source }
+---@return table { isDrySpell, severity, dryDays, dryHours, daysBack, daysAhead, thresholdDays, source }
 function WeatherGuard:getDroughtOutlook()
     if self._droughtScanner == nil then
         -- DroughtScanner.new, NOT DroughtScanner(). The class is a plain table with no

@@ -90,8 +90,8 @@ A dry spell is half a month of game time without rain: 15 days at a 30-day month
 
 The dry run that counts is the dry time so far plus the dry time ahead:
 
-- `daysBack`: game days since rain, from the engine's own rain clock (`Weather:getTimeSinceLastRain`). The engine keeps one number, not a day-by-day history: the time since rain, snow or hail last fell (a fall scale above 0.05). It is saved in whole game minutes and sent to a client that joins. `nil` when the clock is unreadable (then only the forecast counts).
-- `daysAhead`: game days from now to the first forecast item with a rain scale above 0.1, or to the end of the forecast when it holds no rain. It reads the real forecast only; the climate fill is not used.
+- `daysBack`: game days since rain, from the engine's own rain clock (`Weather:getTimeSinceLastRain`). The engine keeps one number, not a day-by-day history: the time since rain, snow or hail last fell (a fall scale above 0.05). It is saved in whole game minutes and sent to a client that joins. `nil` when the clock is unreadable (then only the forecast counts). While rain falls now it reads 0.
+- `daysAhead`: game days from now to the first forecast item with a rain scale above 0.1, or to the end of the forecast when it holds no rain. `nil` when the forecast is unreadable (then only the clock counts). It reads the real forecast only; the climate fill is not used.
 - `dryDays` (and `dryHours`) is `daysBack + daysAhead`, a fraction of a day. `severity` is 0 at the threshold and 1 at twice the threshold; an engine drought flag on today's or tomorrow's forecast item adds a floor of 0.1 and a 1.2 factor, as before. `source` is always `"forecast"`.
 
 ### Two rules the surface keeps
