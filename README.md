@@ -78,9 +78,21 @@ The grounded climate fills gaps in `getEffectiveRain` (days the forecast shows a
 | Kind of reader | Examples | Reads | Fill |
 |----------------|----------|-------|------|
 | **Per-day**: asks what rain falls on a given day | material wetness that settles each day, hay drying, a forecast display | `getForecastDayRain` (the day) or `getForecastRain` (one moment) | none: the real forecast |
-| **Per-season**: totals rain over a season | a drought outlook, a seasonal rain budget | `getEffectiveRain` | kept |
+| **Per-season**: totals rain over a season | a seasonal rain budget | `getEffectiveRain` | kept |
 
-A per-day reader that used `getEffectiveRain` would add climate rain on top of the real rain days, and for today the real part would be one moment of the forecast (now). Weather Guard's own drought outlook (`getDroughtOutlook`, `isDrySpell`) reads `getEffectiveRain` today and is not changed here.
+A per-day reader that used `getEffectiveRain` would add climate rain on top of the real rain days, and for today the real part would be one moment of the forecast (now). Weather Guard's own drought outlook (`getDroughtOutlook`, `isDrySpell`) does not read `getEffectiveRain`: it counts dry time from the engine's rain clock and the real forecast, see the next section.
+
+### The drought outlook
+
+`wg:getDroughtOutlook()` returns `{ isDrySpell, severity, dryDays, dryHours, daysBack, daysAhead, thresholdDays, source }`; `wg:isDrySpell()` returns its `isDrySpell`.
+
+A dry spell is half a month of game time without rain: 15 days at a 30-day month (the Met Eireann definition), 6 days at a 12-day month, 12 game hours at a 1-day month. The threshold is `Environment.daysPerPeriod / 2` days and is measured in game minutes, so a month shorter than 2 days still works.
+
+The dry run that counts is the dry time so far plus the dry time ahead:
+
+- `daysBack`: game days since rain, from the engine's own rain clock (`Weather:getTimeSinceLastRain`). The engine keeps one number, not a day-by-day history: the time since rain, snow or hail last fell (a fall scale above 0.05). It is saved in whole game minutes and sent to a client that joins. `nil` when the clock is unreadable (then only the forecast counts).
+- `daysAhead`: game days from now to the first forecast item with a rain scale above 0.1, or to the end of the forecast when it holds no rain. It reads the real forecast only; the climate fill is not used.
+- `dryDays` (and `dryHours`) is `daysBack + daysAhead`, a fraction of a day. `severity` is 0 at the threshold and 1 at twice the threshold; an engine drought flag on today's or tomorrow's forecast item adds a floor of 0.1 and a 1.2 factor, as before. `source` is always `"forecast"`.
 
 ### Two rules the surface keeps
 
