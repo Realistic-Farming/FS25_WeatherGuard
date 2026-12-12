@@ -46,7 +46,7 @@ end
 | `wg:getForecastHumidity(daysAhead)` | the day's MINIMUM humidity (the drying window), a bare number or `nil` past the filled horizon |
 | `wg:getForecastDayRain(daysAhead)` | the WHOLE forecast day: `{ rainScale, rainHours, coveredHours }` from the real forecast, no climate fill; `rainScale` is the largest rain scale of the items that overlap the day, `rainHours` the hours that rain items cover, `coveredHours` the hours of the day the forecast covers (24 for a whole day); `nil` past the filled horizon |
 | `wg:getForecastDayTemperature(daysAhead)` | the day's `{ high, low }` in degrees C from the engine's `getDailyForecast`; a field is `nil` where the engine does not cover it; `nil` past the filled horizon |
-| `wg:getForecastDayHumidity(daysAhead)` | the day's drying-window humidity (0 to 1) with the day's OWN rain clock (counted through the forecast items, taken at the day's warmest hour) and the day's OWN season; a bare number or `nil` |
+| `wg:getForecastDayHumidity(daysAhead)` | the day's drying-window humidity (0 to 1) with the day's OWN rain clock (counted through the forecast items, taken at the day's warmest hour) and the day's OWN month row; a bare number or `nil` |
 | `wg:getEffectiveRain(daysAhead)` | `{ rainScale, isRaining, source, rainWasFilled }`: the real forecast with the grounded climate filling gaps. For per-season readers only, see below |
 | `wg:getWeatherMode()` | the dial: `1` Real weather only, `2` Arid, `3` Normal (default), `4` Wet |
 | `wg:getContext()` | `{ currentSky, mode, modeName, forecastHorizonDays, forecastHorizonMeasured, rwEnriching }` |
@@ -59,7 +59,7 @@ end
 `getForecastRain`, `getForecastTemperature` and `getForecastHumidity` read ONE MOMENT of forecast day `d`:
 
 - `getForecastRain(d)` and `getForecastTemperature(d)` read the current time of day on day `d`. At 14:00 they read 14:00 on day `d`. Rain at 06:00 or 20:00 of that day is not seen, and the temperature is not the day's high or low.
-- `getForecastHumidity(d)` uses day `d`'s high and low, but the rain clock of now and the current season.
+- `getForecastHumidity(d)` uses day `d`'s own month, but the rain clock of now.
 
 A reader that needs the DAY uses the day reads. They are kept next to the old getters; the old getters do not change.
 
@@ -69,7 +69,7 @@ A reader that needs the DAY uses the day reads. They are kept next to the old ge
 | `getForecastTemperature(d)` | `getForecastDayTemperature(d)` |
 | `getForecastHumidity(d)` | `getForecastDayHumidity(d)` |
 
-Day `d` is the calendar day `currentMonotonicDay + d`, from 00:00 to 24:00. The day reads use the real forecast only, in every weather mode. The engine drops a forecast item once the next one has started, so for today the hours before the current item started are not in `getForecastDayRain`: `coveredHours` tells how much of the day was read, and a reader that needs a whole day reads at the day change or checks `coveredHours == 24`. `getForecastDayHumidity` reads the rain clock at the day's warmest hour (the engine's own time for the day's high, about 15:33); for today, after that hour, it reads now. The engine's `getDailyForecast` finds the day's high and low only in the items still in its array, so for today `getForecastDayTemperature` can lack the low (or the high) and `getForecastDayHumidity(0)` is then `nil`; days 1 and later are covered whole. Only rain items reset the rain clock going forward; snow and hail items do not. A forecast item counts as rain when its rain scale is above 0.1, as in `getEffectiveRain`; snow and hail items do not count as rain here.
+Day `d` is the calendar day `currentMonotonicDay + d`, from 00:00 to 24:00. The day reads use the real forecast only, in every weather mode. The engine drops a forecast item once the next one has started, so for today the hours before the current item started are not in `getForecastDayRain`: `coveredHours` tells how much of the day was read, and a reader that needs a whole day reads at the day change or checks `coveredHours == 24`. `getForecastDayHumidity` reads the rain clock at the day's warmest hour (the engine's own time for the day's high, about 15:33); for today, after that hour, it reads now. The engine's `getDailyForecast` finds the day's high and low only in the items still in its array, so for today `getForecastDayTemperature` can lack the low (or the high); the humidity read does not use temperature. Only rain items reset the rain clock going forward; snow and hail items do not. A forecast item counts as rain when its rain scale is above 0.1, as in `getEffectiveRain`; snow and hail items do not count as rain here.
 
 ### Which reader gets the climate fill
 
