@@ -25,13 +25,16 @@ local function read(wg, name, ...)
   return f(wg, ...)
 end
 
--- Independent reference: the closed form written out again in the test, so a change of
--- the model in the source shows here instead of moving both sides together.
-local function esat(T) return 6.1078 * math.exp(17.27 * T / (237.3 + T)) end
-local function refHumidity(baseline, high, low, minutes)
-  local tm = (high + low) / 2
-  local e = baseline * esat(tm) + (0.98 * esat(tm) - baseline * esat(tm)) * math.exp(-minutes / 480)
-  return math.min(1, math.max(0, e / esat(high)))
+-- Independent reference: the month-and-hour model (WG-A1) written out again in the test,
+-- so a change of the model in the source shows here instead of moving both sides together.
+-- Rows are HUMIDITY_DRY of period 4 and period 8, at hours 0, 3, ..., 21.
+local ROW4 = { 69, 73, 74, 57, 46, 44, 53, 63 }
+local ROW8 = { 72, 75, 78, 64, 48, 45, 53, 62 }
+local function refHumidity(row, minutes)
+  local hour = 0.64788735773 * 24          -- the engine's warmest time of day
+  local i = math.floor(hour / 3) + 1
+  local dry = row[i] + (row[i + 1] - row[i]) * (hour - (i - 1) * 3) / 3
+  return math.min(0.98, dry / 100 + 0.20 * math.exp(-minutes / 660))
 end
 
 -- item spec: { day offset, start hour, duration hours, rain scale, season }
@@ -79,7 +82,12 @@ local function newWorld(o)
   local env = {
     weather = weather, currentMonotonicDay = today, dayTime = (o.nowHour or 0) * HOUR,
     currentSeason = o.season or 1, daysPerPeriod = o.dpm or 1,
+    currentPeriod = 4, currentVisualPeriod = 4,
   }
+  env.getPeriodFromDay = function(_self, day)
+    if o.periodOf then return o.periodOf(day - today) end
+    return 4
+  end
   g_currentMission = { environment = env, missionInfo = { savegameDirectory = "/save" },
                        getIsServer = function() return true end }
   local wg = WeatherGuard.new()
@@ -258,43 +266,45 @@ local SPECS_D = {
   { 2, 0, 24, 0.0, 1 }, { 3, 0, 24, 0.0, 3 },
 }
 do
-  local wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D })
+  local wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D,
+                        periodOf = function(d) return d >= 3 and 8 or 4 end })
   -- Day 0: the warmest hour is 212.958 minutes away, all dry: clock = 30 + 212.958.
-  local want0 = refHumidity(0.70, 22, 10, 30 + (TOP_MIN - 720))
+  local want0 = refHumidity(ROW4, 30 + (TOP_MIN - 720))
   near("D1 day 0: the clock runs on from now to the warmest hour", read(wg, "getForecastDayHumidity", 0), want0, 1e-9)
   -- Day 1: rain ended 08:00 on day 1, the warmest hour is 15:33: clock = 15:33 - 8:00.
-  local want1 = refHumidity(0.70, 22, 10, TOP_MIN - 480)
+  local want1 = refHumidity(ROW4, TOP_MIN - 480)
   near("D2 day 1: the clock counts from the rain item that ends 08:00", read(wg, "getForecastDayHumidity", 1), want1, 1e-9)
   -- Day 2: no rain since day 1 08:00.
-  local want2 = refHumidity(0.70, 22, 10, 1440 + TOP_MIN - 480)
+  local want2 = refHumidity(ROW4, 1440 + TOP_MIN - 480)
   near("D3 day 2: the clock runs through the dry hours after the rain", read(wg, "getForecastDayHumidity", 2), want2, 1e-9)
   -- The one-moment getter keeps the clock of now (30 min) for every day.
   local old2 = wg:getForecastHumidity(2)
-  T.near("D4 the old getter is unchanged: today's rain clock for day 2", old2, refHumidity(0.70, 22, 10, 30), 1e-9)
+  -- The one-moment getter: driest dry hour of the day (15:00 in period 4, 44 percent) and today's clock.
+  T.near("D4 the old getter is unchanged: today's rain clock for day 2", old2, 0.44 + 0.20 * math.exp(-30 / 660), 1e-9)
   T.ok("D5 the day read is drier than the old read for day 2", (read(wg, "getForecastDayHumidity", 2) or 2) < old2)
-  -- Day 3 is in another season (autumn baseline 0.75), the engine item says so.
-  local want3 = refHumidity(0.75, 22, 10, 2880 + TOP_MIN - 480)
-  near("D6 day 3 takes its own season from the forecast item", read(wg, "getForecastDayHumidity", 3), want3, 1e-9)
-  T.ok("D7 and that is not the spring baseline",
-       math.abs((read(wg, "getForecastDayHumidity", 3) or 0) - refHumidity(0.70, 22, 10, 2880 + TOP_MIN - 480)) > 1e-4)
+  -- Day 3 is in another month (period 8, a different table row).
+  local want3 = refHumidity(ROW8, 2880 + TOP_MIN - 480)
+  near("D6 day 3 takes its own month row", read(wg, "getForecastDayHumidity", 3), want3, 1e-9)
+  T.ok("D7 and that is not the row of period 4",
+       math.abs((read(wg, "getForecastDayHumidity", 3) or 0) - refHumidity(ROW4, 2880 + TOP_MIN - 480)) > 1e-4)
 end
 do
   -- Rain at the warmest hour: saturated.
   local wg = newWorld({ nowHour = 12, sinceRain = 500, specs = {
     { 0, 0, 24, 0.0 }, { 1, 0, 14, 0.0 }, { 1, 14, 4, 0.6 }, { 1, 18, 6, 0.0 } } })
-  near("D8 rain at 15:33 of the day: HUMIDITY_WET", read(wg, "getForecastDayHumidity", 1), 0.98)
+  near("D8 rain at 15:33 of the day: HUMIDITY_WET", read(wg, "getForecastDayHumidity", 1), 0.90)
   -- Rain that falls after the warmest hour does not reset that day's clock.
   local wg2 = newWorld({ nowHour = 12, sinceRain = 500, specs = {
     { 0, 0, 24, 0.0 }, { 1, 0, 18, 0.0 }, { 1, 18, 6, 0.6 } } })
   near("D9 rain after the warmest hour is not in the clock",
-       read(wg2, "getForecastDayHumidity", 1), refHumidity(0.70, 22, 10, 500 + (1440 + TOP_MIN - 720)), 1e-9)
+       read(wg2, "getForecastDayHumidity", 1), refHumidity(ROW4, 500 + (1440 + TOP_MIN - 720)), 1e-9)
   -- Today after the warmest hour: the moment read is now.
   local wg3 = newWorld({ nowHour = 18, sinceRain = 90, specs = { { 0, 12, 12, 0.0 } } })
-  near("D10 today after the warmest hour reads now", read(wg3, "getForecastDayHumidity", 0), refHumidity(0.70, 22, 10, 90), 1e-9)
+  near("D10 today after the warmest hour reads now", read(wg3, "getForecastDayHumidity", 0), refHumidity(ROW4, 90), 1e-9)
   -- Raining now, dry ahead: the clock is 0 now.
   local wg4 = newWorld({ nowHour = 6, sinceRain = 0, specs = { { 0, 0, 8, 0.6 }, { 0, 8, 16, 0.0 } } })
   near("D11 rain that ends 08:00: the clock counts from its end",
-       read(wg4, "getForecastDayHumidity", 0), refHumidity(0.70, 22, 10, TOP_MIN - 480), 1e-9)
+       read(wg4, "getForecastDayHumidity", 0), refHumidity(ROW4, TOP_MIN - 480), 1e-9)
 end
 do
   local wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D, dropRainClock = true })
@@ -303,11 +313,13 @@ do
   T.isNil("D13 past the horizon: nil", read(wg, "getForecastDayHumidity", 4))
   T.isNil("D14 negative: nil", read(wg, "getForecastDayHumidity", -1))
   wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D, sentinel = true })
-  T.isNil("D15 an uncovered day (sentinel temperatures): nil", read(wg, "getForecastDayHumidity", 1))
+  near("D15 the model reads no temperature: sentinel temperatures change nothing",
+       read(wg, "getForecastDayHumidity", 1), refHumidity(ROW4, TOP_MIN - 480), 1e-9)
   wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D, daily = { [1] = "sentinel" } })
-  T.isNil("D16 one uncovered day: nil", read(wg, "getForecastDayHumidity", 1))
-  wg = newWorld({ nowHour = 12, sinceRain = 30, specs = { { 0, 0, 24, 0.0, 7 }, { 1, 0, 24, 0.0, 7 } } })
-  T.isNil("D17 a season with no baseline: nil", read(wg, "getForecastDayHumidity", 1))
+  near("D16 and one uncovered temperature day changes nothing",
+       read(wg, "getForecastDayHumidity", 1), refHumidity(ROW4, TOP_MIN - 480), 1e-9)
+  wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D, periodOf = function() return 13 end })
+  T.isNil("D17 a month with no table row: nil", read(wg, "getForecastDayHumidity", 1))
   wg = newWorld({ nowHour = 12, sinceRain = 30, specs = { { 0, 0, 24, 0.0 }, { 1, 0, 12, 0.0 } }, daily = { [1] = { 22, 10 } } })
   T.isNil("D18 the forecast does not reach the warmest hour of that day: nil", read(wg, "getForecastDayHumidity", 1))
   wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D, dropVariation = true })
@@ -356,6 +368,6 @@ do
   WeatherForecast = nil
   local wg = newWorld({ nowHour = 12, sinceRain = 30, specs = SPECS_D })
   near("E5 no WeatherForecast global: the engine's constant is the fallback",
-       read(wg, "getForecastDayHumidity", 1), refHumidity(0.70, 22, 10, TOP_MIN - 480), 1e-9)
+       read(wg, "getForecastDayHumidity", 1), refHumidity(ROW4, TOP_MIN - 480), 1e-9)
   WeatherForecast = saved
 end
