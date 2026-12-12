@@ -124,6 +124,17 @@ WeatherGuard.HUMIDITY_FLOOR = 0.5
 -- two siblings): a fall scale above this. The same test resets its rain clock.
 WeatherGuard.FALL_SCALE     = 0.05
 
+-- The time of day of the day's warmest hour, as a fraction of the day. It is the
+-- engine's own WeatherForecast.CURVE_TOP_TIME (the time getDailyForecast reads the
+-- day's high at: 0.64788735773, about 15:33). The literal is the fallback if the class
+-- is not visible.
+local FALLBACK_CURVE_TOP_TIME = 0.64788735773
+local function curveTopFraction()
+    return (type(WeatherForecast) == "table"
+        and type(WeatherForecast.CURVE_TOP_TIME) == "number")
+        and WeatherForecast.CURVE_TOP_TIME or FALLBACK_CURVE_TOP_TIME
+end
+
 -- The native forecast horizon, confirmed twice from opposite directions:
 --   source      - RW's fill loop is `lastItem.startDay < currentMonotonicDay + 9`
 --                 (RealisticWeather Weather.lua:344)
@@ -308,7 +319,9 @@ function WeatherGuard:getCurrentSky()
     }
 end
 
---- Forward rain intensity, sampled at the current time of day.
+--- Forward rain intensity, sampled at the current time of day: ONE MOMENT of day
+--- d (14:00 now reads 14:00 on day d). Rain at another hour of that day is not seen.
+--- For the whole day use getForecastDayRain.
 ---@param daysAhead number  0 = now. Fractional days are floored to whole days.
 ---@return number|nil  rain intensity, or nil past the filled horizon (the honest edge)
 function WeatherGuard:getForecastRain(daysAhead)
@@ -332,7 +345,8 @@ function WeatherGuard:getForecastRain(daysAhead)
     return self:_rainScaleOfItem(item)
 end
 
---- Forward temperature.
+--- Forward temperature: ONE MOMENT, the hourly forecast daysAhead x 24 hours from now.
+--- For the day's high and low use getForecastDayTemperature.
 ---@param daysAhead number  0 = now.
 ---@return number|nil  temperature, or nil past the filled horizon
 function WeatherGuard:getForecastTemperature(daysAhead)
@@ -373,7 +387,7 @@ end
 --- forecast slot covers, with the day's own period. A slot that rains, snows or
 --- hails reads the wet value, so a day with one never reads above it. The rain
 --- clock is today's. The engine drops a slot once it is over, so day 0 is the
---- rest of today's slots.
+--- rest of today's slots. For the day's own rain clock use getForecastDayHumidity.
 --- Returns a BARE NUMBER or NIL, never a sentinel: nil for daysAhead < 0, nil past
 --- the filled horizon, nil on an unreadable read. nil IS the absent signal.
 ---@param daysAhead number  0 = today. Fractional days are floored.
@@ -456,6 +470,268 @@ function WeatherGuard:getForecastHumidity(daysAhead)
         return math.min(lowest, WeatherGuard.HUMIDITY_WET)
     end
     return lowest
+end
+
+-- =========================================================
+-- DAY READS (issue 12, option B): the whole of forecast day d, not one moment of it.
+-- =========================================================
+-- getForecastRain / getForecastTemperature / getForecastHumidity above read ONE
+-- moment (the current time of day on day d, and for humidity today's rain clock and
+-- season). A reader that needs the DAY (the day's rain, the day's high and low, the
+-- day's drying window) uses the three reads below. "Day d" is the calendar day
+-- currentMonotonicDay + d, from 00:00 to 24:00. They read the real forecast only:
+-- no climate fill, in any weather mode (see getEffectiveRain for who gets the fill).
+
+-- DAY_MS as a float: days-apart times DAY_MS must not run in 32-bit integer arithmetic
+-- (the offline test runner's Lua has 32-bit integers; the engine's has doubles only).
+local DAY_MS_F = DAY_MS + 0.0
+
+-- Milliseconds of forecast item `it` that fall inside day `day`, as the span
+-- [from, to) in ms from the start of that day, or nil when it does not touch it.
+-- Pair arithmetic on small numbers (days apart), never an absolute ms scalar.
+local function itemSpanInDay(it, day)
+    local s = (it.startDay - day) * DAY_MS_F + it.startDayTime
+    local e = s + (type(it.duration) == "number" and it.duration or 0)
+    local from = math.max(s, 0)
+    local to   = math.min(e, DAY_MS)
+    if to <= from then
+        return nil
+    end
+    return from, to
+end
+
+--- The rain of the whole forecast day d (the real forecast, no climate fill).
+--- One reader for the day: "is there rain on day d, how strong, how long". A short
+--- shower and a wet day read differently (rainHours), which is what drying needs.
+--- A forecast item counts as rain when its rain scale is above MIN_RAIN_THRESHOLD,
+--- the same threshold getEffectiveRain uses. Only rain scale counts (as for
+--- getForecastRain): snow and hail items are not rain here.
+--- Input: daysAhead, a number of days, 0 = today; a fraction floors to a whole day.
+--- Output, a table:
+---   rainScale    the LARGEST rain scale of the forecast items that overlap day d
+---                (the unit of getForecastRain; 0 when no item overlapping the day rains)
+---   rainHours    hours of day d that rain items cover (0 to 24)
+---   coveredHours hours of day d the forecast array covers (0 to 24). It is 24 for a
+---                whole day. It is less for today, because the engine drops a forecast
+---                item once the next one has started: the current item stays in the array
+---                from its own start, but the hours before it started are not covered. It
+---                is also less for the last forecast day. rainHours counts only covered
+---                hours, so a consumer that needs a whole day checks coveredHours == 24,
+---                or reads at the day change, when today is whole.
+--- Returns nil when daysAhead is negative or NaN (a missing or non-numeric argument
+--- reads as 0, as in the other getters), the weather or its
+--- forecastItems array is unreadable, no forecast item overlaps day d (past the
+--- horizon), or the rain scale of an overlapping item is unreadable. Never a fake 0.
+---@param daysAhead number  0 = today.
+---@return table|nil { rainScale, rainHours, coveredHours }
+function WeatherGuard:getForecastDayRain(daysAhead)
+    local env     = self:_env()
+    local weather = self:_weather()
+    if env == nil or weather == nil then
+        return nil
+    end
+    daysAhead = tonumber(daysAhead) or 0
+    if daysAhead ~= daysAhead or daysAhead < 0 then
+        return nil
+    end
+    daysAhead = math.floor(daysAhead)
+
+    local items = weather.forecastItems
+    if type(items) ~= "table" then
+        return nil
+    end
+
+    local day         = (env.currentMonotonicDay or 0) + daysAhead
+    local peak        = 0
+    local rainMs      = 0
+    local coveredMs   = 0
+    for _, it in ipairs(items) do
+        if type(it) == "table" and type(it.startDay) == "number"
+            and type(it.startDayTime) == "number" then
+            local from, to = itemSpanInDay(it, day)
+            if from ~= nil then
+                local rain = self:_rainScaleOfItem(it)
+                if rain == nil then
+                    return nil
+                end
+                coveredMs = coveredMs + (to - from)
+                if rain > peak then
+                    peak = rain
+                end
+                if rain > WeatherGuard.MIN_RAIN_THRESHOLD then
+                    rainMs = rainMs + (to - from)
+                end
+            end
+        end
+    end
+    if coveredMs <= 0 then
+        return nil   -- past the horizon, or a gap in the fill
+    end
+
+    return {
+        rainScale    = peak,
+        rainHours    = rainMs / 3600000,
+        coveredHours = coveredMs / 3600000,
+    }
+end
+
+--- The high and low temperature of forecast day d, from the engine's own
+--- WeatherForecast:getDailyForecast (the day's temperature curve at its warmest and
+--- coldest time, scaled by the engine's own uncertainty factor 1.025^(d-1)).
+--- Input: daysAhead, a number of days, 0 = today; a fraction floors to a whole day.
+--- Output, a table, in degrees C: { high, low }. A field is nil when the engine does
+--- not cover that point of the day (the sentinel values are never passed on): today
+--- after the day's coldest time has passed, the low can be nil while the high is read.
+--- Returns nil when daysAhead is negative or NaN (a missing argument reads as 0),
+--- daysAhead is past the
+--- measured horizon, getDailyForecast is absent or fails, or neither value is covered.
+---@param daysAhead number  0 = today.
+---@return table|nil { high, low }
+function WeatherGuard:getForecastDayTemperature(daysAhead)
+    local weather = self:_weather()
+    if weather == nil then
+        return nil
+    end
+    daysAhead = tonumber(daysAhead) or 0
+    if daysAhead ~= daysAhead or daysAhead < 0 then
+        return nil
+    end
+    daysAhead = math.floor(daysAhead)
+
+    local horizon = self:getForecastHorizonDays()
+    if horizon ~= nil and daysAhead > horizon then
+        return nil
+    end
+
+    local forecast = weather.forecast
+    if forecast == nil or type(forecast.getDailyForecast) ~= "function" then
+        WGLogger.warnOnce("dailyForecast",
+            "getForecastDayTemperature: weather.forecast:getDailyForecast is absent; the day's high and low report nil")
+        return nil
+    end
+    local ok, daily = pcall(forecast.getDailyForecast, forecast, daysAhead)
+    if not ok or type(daily) ~= "table" then
+        return nil
+    end
+
+    local high = isNumber(daily.highTemperature) and daily.highTemperature or nil
+    local low  = isNumber(daily.lowTemperature)  and daily.lowTemperature  or nil
+    if high == nil and low == nil then
+        return nil
+    end
+    return { high = high, low = low }
+end
+
+--- Minutes since rain at the day's warmest hour of forecast day d, worked out from
+--- the forecast items that come before it, and the season of the forecast item that
+--- covers that hour. Rain items (scale above MIN_RAIN_THRESHOLD) set the clock to
+--- zero while they last; dry hours add to it; the engine's own clock now is the start.
+--- For today, once the warmest hour has passed, the moment read is now.
+---@return number|nil minutes, number|nil season, boolean|nil rainingThen
+function WeatherGuard:_rainClockAt(daysAhead)
+    local env     = self:_env()
+    local weather = self:_weather()
+    if env == nil or weather == nil then
+        return nil
+    end
+    local items = weather.forecastItems
+    if type(items) ~= "table" then
+        return nil
+    end
+    local clockNow = tryCall(weather, "getTimeSinceLastRain")
+    if type(clockNow) ~= "number" or clockNow ~= clockNow or clockNow < 0 then
+        return nil
+    end
+
+    local topFraction = curveTopFraction()
+    local nowTime = env.dayTime or 0
+    local today   = env.currentMonotonicDay or 0
+
+    -- ms from now to the target moment; today after the warmest hour reads now.
+    local target = daysAhead * DAY_MS_F + topFraction * DAY_MS_F - nowTime
+    if target < 0 then
+        target = 0
+    end
+
+    local lastRainEnd = -clockNow * 60000   -- ms from now; <= 0
+    local covering    = nil
+    for _, it in ipairs(items) do
+        if type(it) == "table" and type(it.startDay) == "number"
+            and type(it.startDayTime) == "number" then
+            local s = (it.startDay - today) * DAY_MS_F + it.startDayTime - nowTime
+            local e = s + (type(it.duration) == "number" and it.duration or 0)
+            if s > target then
+                break   -- ascending: nothing later starts before the target
+            end
+            if e > 0 then
+                local rain = self:_rainScaleOfItem(it)
+                if rain == nil then
+                    return nil
+                end
+                if rain > WeatherGuard.MIN_RAIN_THRESHOLD then
+                    lastRainEnd = math.max(lastRainEnd, math.min(e, target))
+                end
+                if target < e then
+                    covering = it
+                end
+            end
+        end
+    end
+    if covering == nil or type(covering.season) ~= "number" then
+        return nil   -- the forecast does not reach the warmest hour of that day
+    end
+
+    local minutes = (target - lastRainEnd) / 60000
+    return minutes, covering.season, minutes <= 0
+end
+
+--- The humidity of forecast day d at the day's warmest hour, with the day's OWN rain
+--- clock and month (getForecastHumidity uses the clock of now for every day, and the
+--- driest hour of the slots that are dry). Same model as the current read: the dry
+--- level of the day's month at that hour (dryAt), raised by the rain clock's term
+--- (dryHumidity). The rain clock is the minutes since rain at the day's warmest hour
+--- (_rainClockAt), counted through the real forecast items, and the month is the
+--- day's own, as in getForecastHumidity. Only rain items reset the clock going
+--- forward; snow and hail items do not (the engine's clock now does reset on them).
+--- When rain falls at that hour the read is HUMIDITY_WET, as the sky read does.
+--- Input: daysAhead, a number of days, 0 = today; a fraction floors to a whole day.
+--- Output: a bare number, a fraction 0 to 1, or nil. No defaulted companion: nil IS
+--- the absent signal. Nil when daysAhead is negative or NaN (a missing argument reads
+--- as 0), the forecast does not reach the warmest hour of that day (past the horizon
+--- or a gap), the rain clock cannot be read, or the day's month has no table row.
+---@param daysAhead number  0 = today.
+---@return number|nil humidity
+function WeatherGuard:getForecastDayHumidity(daysAhead)
+    daysAhead = tonumber(daysAhead) or 0
+    if daysAhead ~= daysAhead or daysAhead < 0 then
+        return nil
+    end
+    daysAhead = math.floor(daysAhead)
+
+    local env = self:_env()
+    if env == nil then
+        return nil
+    end
+    local minutes, _, rainingThen = self:_rainClockAt(daysAhead)
+    if minutes == nil then
+        return nil
+    end
+    if rainingThen then
+        return WeatherGuard.HUMIDITY_WET
+    end
+
+    local day = (env.currentMonotonicDay or 0) + daysAhead
+    local period
+    if env.visualPeriodLocked then
+        period = env.currentVisualPeriod
+    else
+        period = tryCall(env, "getPeriodFromDay", day)
+    end
+    local row = period ~= nil and WeatherGuard.HUMIDITY_DRY[period] or nil
+    if row == nil then
+        return nil
+    end
+    return dryHumidity(dryAt(row, curveTopFraction() * 24), minutes)
 end
 
 --- The active weather-mode dial.
@@ -558,6 +834,14 @@ end
 -- =========================================================
 
 --- Both-face resolution: real forecast leads, climate fills gaps.
+--- WHO READS THIS (ruled, issue 13 option E). The fill is for PER-SEASON readers:
+--- a reader that totals rain over a season, where short months sample too few days
+--- of each season. They keep this getter. PER-DAY readers (hay or material wetness
+--- settling each day, a forecast display, anything that asks "did it rain on day d")
+--- must NOT use it: the fill adds rain on top of the real rain days, and on day 0 the
+--- real part is one moment (getForecastRain(0): now, 00:00 at the day change). They read the real forecast with no fill:
+--- getForecastDayRain (the day) or getForecastRain (one moment). The fill never
+--- reaches those reads. In mode 1 (Real weather only) this getter has no fill either.
 ---@param daysAhead number  0 = now. Fractional days floor to whole days.
 ---@return table { rainScale, isRaining, source, rainWasFilled }
 function WeatherGuard:getEffectiveRain(daysAhead)
@@ -1190,6 +1474,17 @@ function WeatherGuard:consoleCommandStatus()
         table.insert(temp, string.format("d+%d=%s", d, tostring(self:getForecastTemperature(d))))
     end
     table.insert(lines, "  forecast temp: " .. table.concat(temp, " "))
+
+    local dayRead = {}
+    for d = 0, 4 do
+        local r  = self:getForecastDayRain(d)
+        local t  = self:getForecastDayTemperature(d)
+        local hm = self:getForecastDayHumidity(d)
+        table.insert(dayRead, string.format("d+%d=[rain=%s hours=%s covered=%s high=%s low=%s hum=%s]", d,
+            tostring(r and r.rainScale), tostring(r and r.rainHours), tostring(r and r.coveredHours),
+            tostring(t and t.high), tostring(t and t.low), tostring(hm)))
+    end
+    table.insert(lines, "  forecast day: " .. table.concat(dayRead, " "))
 
     return table.concat(lines, "\n")
 end
