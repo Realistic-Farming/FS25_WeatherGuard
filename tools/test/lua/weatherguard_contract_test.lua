@@ -71,7 +71,8 @@ end
 ---@param o table  opt-outs: dropRainFallScale, dropIsRaining, dropCloud, dropTemp,
 ---                dropMinMax, dropTimeSinceRain, dropForecastItems, dropForecast,
 ---                dropVariationRain, dropWeatherObjects, dropWeatherTypeAtTime;
----                overrides: minMax = {lo, hi}, timeSinceRain = minutes, season = n
+---                dryForecast; overrides: minMax = {lo, hi}, timeSinceRain = minutes,
+---                season = n (the period is that season's first month; 0 = unreadable)
 local function newWorld(o)
   o = o or {}
   local items = o.items or buildItems(9)
@@ -119,7 +120,8 @@ local function newWorld(o)
   if not o.dropVariation then
     weather.getForecastInstanceVariation = function(_self, item)
       if o.dropVariationRain then return { rain = {} } end
-      return { rain = { rainfallScale = (item.objectIndex or 0) * 0.1, snowfallScale = 0 } }
+      local scale = o.dryForecast and 0 or (item.objectIndex or 0) * 0.1
+      return { rain = { rainfallScale = scale, snowfallScale = 0 }, minTemperature = 15, maxTemperature = 25 }
     end
   end
   if not o.dropWeatherTypeAtTime then
@@ -132,6 +134,9 @@ local function newWorld(o)
     dayTime             = NOON,
     currentSeason       = o.season or 1,
   }
+  local season = o.season or 1
+  if season >= 1 then env.currentPeriod = season * 3 - 2 end
+  env.getPeriodFromDay = function() return env.currentPeriod end
   if not o.dropCloud then
     env.cloudUpdater = { getCloudCoverage = function() return 0.62 end }
   end
@@ -201,7 +206,7 @@ do
   T.near("sky: cloudCoverage from environment.cloudUpdater", sky.cloudCoverage, 0.62)
   T.near("sky: temperature from weather.temperatureUpdater", sky.temperature, 18.5)
   T.near("sky: temperature from weather.temperatureUpdater", sky.temperature, 18.5)
-  T.near("sky: humidity is 0.98 flat while precipitating (the rain gate)", sky.humidity, 0.98)
+  T.near("sky: humidity is 0.90 flat while precipitating (the rain gate)", sky.humidity, 0.90)
   T.eq("sky: a live rain-gate humidity is not flagged as defaulted", sky.humidityDefaulted, false)
   -- Today is item 1 -> objectIndex 1 -> odd -> SUN.
   T.eq("sky: weatherType is the lowercase category name", sky.weatherType, "sun")
@@ -255,52 +260,44 @@ do
           newGuard():getCurrentSky().temperature)
 end
 
--- WG-12 closed-form humidity. With the rain gate off and min=max=T_current the
--- model collapses to the blend itself, so the assertions are clean numbers:
---   t=0         -> e = eWet  -> humidity = HUMIDITY_WET          (0.98)
---   t->inf      -> e = eDry  -> humidity = spring baseline        (0.70)
---   t=tau*ln2   -> e midpoint -> humidity = (0.70 + 0.98)/2      (0.84)
+-- WG-A1 humidity: the dry level of the month at the game hour, raised after rain. This world
+-- stands at 12:00. Period 1 reads 49 %, period 4 reads 46 %, period 7 reads 48 %.
 do
   clearWorld()
-  newWorld({ dropIsRaining = true, dropRainFallScale = true,
-             minMax = { 18.5, 18.5 }, timeSinceRain = 0 })
+  newWorld({ dropIsRaining = true, dropRainFallScale = true, timeSinceRain = 0 })
   local sky = newGuard():getCurrentSky()
-  T.near("humidity: just rained, still saturated at the wet end", sky.humidity, 0.98)
-  T.eq("humidity: a live closed-form value is not flagged", sky.humidityDefaulted, false)
+  T.near("humidity: just rained, 20 points above the dry level", sky.humidity, 0.69)
+  T.eq("humidity: a live model value is not flagged", sky.humidityDefaulted, false)
 end
 
 do
   clearWorld()
-  newWorld({ dropIsRaining = true, dropRainFallScale = true,
-             minMax = { 18.5, 18.5 }, timeSinceRain = 1e9 })
+  newWorld({ dropIsRaining = true, dropRainFallScale = true, timeSinceRain = 1e9 })
   local sky = newGuard():getCurrentSky()
-  T.near("humidity: long dry, decays to the spring dry baseline", sky.humidity, 0.70)
-  T.eq("humidity: the dry-end baseline is still a live value", sky.humidityDefaulted, false)
+  T.near("humidity: long dry, period 1's dry level at noon", sky.humidity, 0.49)
+  T.eq("humidity: the dry level is still a live value", sky.humidityDefaulted, false)
 end
 
 do
   clearWorld()
-  newWorld({ dropIsRaining = true, dropRainFallScale = true,
-             minMax = { 18.5, 18.5 }, timeSinceRain = 480 * math.log(2) })
+  newWorld({ dropIsRaining = true, dropRainFallScale = true, timeSinceRain = 660 * math.log(2) })
   local sky = newGuard():getCurrentSky()
-  T.near("humidity: at the tau midpoint the blend is half-way", sky.humidity, 0.84)
+  T.near("humidity: 660 ln 2 minutes after rain the rise is half", sky.humidity, 0.59)
 end
 
 do
   clearWorld()
-  newWorld({ dropIsRaining = true, dropRainFallScale = true,
-             minMax = { 18.5, 18.5 }, timeSinceRain = 1e9, season = 2 })
+  newWorld({ dropIsRaining = true, dropRainFallScale = true, timeSinceRain = 1e9, season = 2 })
   local sky = newGuard():getCurrentSky()
-  T.near("humidity: summer dry baseline decays to 0.55", sky.humidity, 0.55)
-  T.eq("humidity: season 2 uses the summer dry end", sky.humidityDefaulted, false)
+  T.near("humidity: summer's first month has its own level", sky.humidity, 0.46)
+  T.eq("humidity: period 4 is live", sky.humidityDefaulted, false)
 end
 
 do
   clearWorld()
-  newWorld({ dropIsRaining = true, dropRainFallScale = true,
-             minMax = { 18.5, 18.5 }, timeSinceRain = 1e9, season = 3 })
+  newWorld({ dropIsRaining = true, dropRainFallScale = true, timeSinceRain = 1e9, season = 3 })
   local sky = newGuard():getCurrentSky()
-  T.near("humidity: autumn dry baseline decays to 0.75", sky.humidity, 0.75)
+  T.near("humidity: autumn's first month has its own level", sky.humidity, 0.48)
 end
 
 do
@@ -313,28 +310,29 @@ end
 
 do
   clearWorld()
-  newWorld({ dropIsRaining = true, dropRainFallScale = true, dropMinMax = true })
+  local env = newWorld({ dropIsRaining = true, dropRainFallScale = true, timeSinceRain = 1e9 })
+  env.dayTime = nil
   local sky = newGuard():getCurrentSky()
-  T.near("humidity-defaulted: a nil day mean falls to the ruled 0.5 floor", sky.humidity, 0.5)
-  T.eq("humidity-defaulted: the nil-mean floor IS flagged", sky.humidityDefaulted, true)
+  T.near("humidity-defaulted: a nil day time falls to the ruled 0.5 floor", sky.humidity, 0.5)
+  T.eq("humidity-defaulted: the nil-day-time floor IS flagged", sky.humidityDefaulted, true)
 end
 
 do
   clearWorld()
-  newWorld({ dropIsRaining = true, dropRainFallScale = true, dropTemp = true })
+  newWorld({ dropIsRaining = true, dropRainFallScale = true, timeSinceRain = 1e9,
+             dropMinMax = true, dropTemp = true })
   local sky = newGuard():getCurrentSky()
-  T.near("humidity-defaulted: a nil current temperature falls to the ruled 0.5 floor",
-         sky.humidity, 0.5)
-  T.eq("humidity-defaulted: the nil-temperature floor IS flagged", sky.humidityDefaulted, true)
+  T.near("humidity: no temperature is read", sky.humidity, 0.49)
+  T.eq("humidity: and an unreadable temperature is not a default", sky.humidityDefaulted, false)
 end
 
 do
   clearWorld()
   newWorld({ dropIsRaining = true, dropRainFallScale = true, season = 0 })
   local sky = newGuard():getCurrentSky()
-  T.near("humidity-defaulted: an unreadable season falls to the ruled 0.5 floor",
+  T.near("humidity-defaulted: an unreadable period falls to the ruled 0.5 floor",
          sky.humidity, 0.5)
-  T.eq("humidity-defaulted: the unreadable-season floor IS flagged", sky.humidityDefaulted, true)
+  T.eq("humidity-defaulted: the unreadable-period floor IS flagged", sky.humidityDefaulted, true)
 end
 
 do
@@ -434,18 +432,13 @@ end
 -- ══════════════════════════════════════════════════════════
 -- E2. Forward humidity (WG-12): the day's MINIMUM, the drying window
 -- ══════════════════════════════════════════════════════════
--- The mock getDailyForecast returns high=25, low=15, so T_mean = 20. With the
--- rain clock at 0 the blend sits at the wet end: humidity = 0.98 * esat(20) /
--- esat(25). The engine's own formula is the reference, computed in-test so the
--- assertion locks the model rather than a stale constant.
+-- Period 1's driest table hour is 15:00, 45 %. With the rain clock at 0 the read is 20 points up.
 do
   clearWorld()
-  newWorld({ timeSinceRain = 0 })
+  newWorld({ timeSinceRain = 0, dryForecast = true })
   local wg = newGuard()
-  local function esat(T) return 6.1078 * math.exp(17.27 * T / (237.3 + T)) end
-  local want = 0.98 * esat(20) / esat(25)
-  T.near("fhum: day 0 is the forecast day's drying window", wg:getForecastHumidity(0), want)
-  T.near("fhum: day 3 uses the same forecast day's window", wg:getForecastHumidity(3), want)
+  T.near("fhum: day 0 is the forecast day's drying window", wg:getForecastHumidity(0), 0.65)
+  T.near("fhum: day 3 uses that day's own slots", wg:getForecastHumidity(3), 0.65)
   T.isNil("fhum: past the filled horizon returns nil (the honest edge)",
           wg:getForecastHumidity(10))
   T.isNil("fhum: far past the horizon returns nil", wg:getForecastHumidity(400))
@@ -454,25 +447,20 @@ end
 
 do
   clearWorld()
-  newWorld({ sentinelDay = true })
-  local wg = newGuard()
-  T.isNil("fhum: a sentinel (uncovered) forecast day is rejected, never math.huge",
-          wg:getForecastHumidity(2))
+  newWorld({ dryForecast = true, dropVariation = true })
+  T.isNil("fhum: an unreadable slot is nil, never a guess", newGuard():getForecastHumidity(2))
 end
 
 do
   clearWorld()
-  newWorld({ dropForecast = true })
-  T.isNil("fhum: nil when weather.forecast is absent", newGuard():getForecastHumidity(1))
+  newWorld({ dropForecastItems = true })
+  T.isNil("fhum: nil when there are no forecast items", newGuard():getForecastHumidity(1))
 end
 
 do
   clearWorld()
-  newWorld({ timeSinceRain = 1e9 })
-  local wg = newGuard()
-  local function esat(T) return 6.1078 * math.exp(17.27 * T / (237.3 + T)) end
-  local want = 0.70 * esat(20) / esat(25)
-  T.near("fhum: long dry, the window is the spring dry end", wg:getForecastHumidity(2), want)
+  newWorld({ timeSinceRain = 1e9, dryForecast = true })
+  T.near("fhum: long dry, the day's driest hour", newGuard():getForecastHumidity(2), 0.45)
 end
 
 -- ══════════════════════════════════════════════════════════
