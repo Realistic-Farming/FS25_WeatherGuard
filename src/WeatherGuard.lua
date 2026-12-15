@@ -685,6 +685,46 @@ function WeatherGuard:_rainClockAt(daysAhead)
     return minutes, covering.season, minutes <= 0
 end
 
+--- Game minutes from now until rain starts in the real forecast (the drought outlook's
+--- "dry days ahead"). Walks the forecast items in order: the first item with a rain scale
+--- above MIN_RAIN_THRESHOLD ends the dry run, at its start (0 when it is raining now).
+--- With no rain in the array the run ends where the forecast ends. Real forecast only, no
+--- climate fill; only rain items count (a snow or hail item does not end the run, as for
+--- getForecastDayRain).
+---@return number|nil minutes, boolean|nil endsInRain  nil when the forecast is unreadable
+function WeatherGuard:_dryMinutesAhead()
+    local env     = self:_env()
+    local weather = self:_weather()
+    if env == nil or weather == nil then
+        return nil
+    end
+    local items = weather.forecastItems
+    if type(items) ~= "table" then
+        return nil
+    end
+    local nowTime = env.dayTime or 0
+    local today   = env.currentMonotonicDay or 0
+    local dryEnd  = 0   -- ms from now where the dry run reaches
+    for _, it in ipairs(items) do
+        if type(it) == "table" and type(it.startDay) == "number"
+            and type(it.startDayTime) == "number" then
+            local s = (it.startDay - today) * DAY_MS_F + it.startDayTime - nowTime
+            local e = s + (type(it.duration) == "number" and it.duration or 0)
+            if e > 0 then
+                local rain = self:_rainScaleOfItem(it)
+                if rain == nil then
+                    return nil
+                end
+                if rain > WeatherGuard.MIN_RAIN_THRESHOLD then
+                    return math.max(0, s) / 60000, true
+                end
+                dryEnd = math.max(dryEnd, e)
+            end
+        end
+    end
+    return dryEnd / 60000, false
+end
+
 --- The humidity of forecast day d at the day's warmest hour, with the day's OWN rain
 --- clock and month (getForecastHumidity uses the clock of now for every day, and the
 --- driest hour of the slots that are dry). Same model as the current read: the dry
@@ -792,7 +832,7 @@ function WeatherGuard:getClimate(season)
 end
 
 --- Drought/dry-stretch outlook.
----@return table { isDrySpell, severity, dryDays, source }
+---@return table { isDrySpell, severity, dryDays, dryHours, daysBack, daysAhead, thresholdDays, source }
 function WeatherGuard:getDroughtOutlook()
     if self._droughtScanner == nil then
         -- DroughtScanner.new, NOT DroughtScanner(). The class is a plain table with no
@@ -1485,6 +1525,13 @@ function WeatherGuard:consoleCommandStatus()
             tostring(t and t.high), tostring(t and t.low), tostring(hm)))
     end
     table.insert(lines, "  forecast day: " .. table.concat(dayRead, " "))
+
+    local dro = self:getDroughtOutlook()
+    if type(dro) == "table" then
+        table.insert(lines, string.format("  dry spell: %s run=%.1fh (back=%s ahead=%s days) threshold=%s days severity=%.2f",
+            tostring(dro.isDrySpell), dro.dryHours or 0, tostring(dro.daysBack), tostring(dro.daysAhead),
+            tostring(dro.thresholdDays), dro.severity or 0))
+    end
 
     return table.concat(lines, "\n")
 end
