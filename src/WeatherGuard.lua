@@ -155,6 +155,9 @@ function WeatherGuard.new()
 
     -- Core-service state.
     self.bedrockBound  = false
+    self.ledgerBound      = false
+    self.networkSyncBound = false
+    self.settingsHubBound = false
     self.ledgerRestored = false
 
     return self
@@ -256,6 +259,9 @@ end
 
 function WeatherGuard:onMissionDelete()
     self.bedrockBound   = false
+    self.ledgerBound      = false
+    self.networkSyncBound = false
+    self.settingsHubBound = false
     self.ledgerRestored = false
 end
 
@@ -1356,10 +1362,11 @@ function WeatherGuard:_bindBedrock()
     if self.bedrockBound then
         return
     end
-    local bound = false
 
+    -- One flag per service: a service that shows up later (the hub can load after
+    -- the ledger) is still bound on a later retry, and none is registered twice.
     local ledger = self:_getLedger()
-    if ledger ~= nil then
+    if ledger ~= nil and not self.ledgerBound then
         ledger:registerModule(WeatherGuard.MODULE_ID, {
             serialize   = function() return { weatherMode = self.weatherMode } end,
             deserialize = function(data)
@@ -1370,11 +1377,11 @@ function WeatherGuard:_bindBedrock()
                 self.ledgerRestored = true
             end,
         })
-        bound = true
+        self.ledgerBound = true
     end
 
     local ns = self:_getNetworkSync()
-    if ns ~= nil then
+    if ns ~= nil and not self.networkSyncBound then
         ns:registerModule(WeatherGuard.MODULE_ID, {
             channel      = "WeatherGuard_Sync",
             onWriteState = function() return { self.weatherMode } end,
@@ -1395,11 +1402,11 @@ function WeatherGuard:_bindBedrock()
                 end
             end,
         })
-        bound = true
+        self.networkSyncBound = true
     end
 
     local hub = self:_getSettingsHub()
-    if hub ~= nil then
+    if hub ~= nil and not self.settingsHubBound then
         hub:registerModule(WeatherGuard.MODULE_ID, {
             selfPersisted = true,   -- WeatherGuard owns the mode; the hub is a mirror
             adminSettings = {
@@ -1407,6 +1414,13 @@ function WeatherGuard:_bindBedrock()
                   min = WeatherGuard.MODE_MIN, max = WeatherGuard.MODE_MAX, step = 1,
                   adminOnly = true, label = "World Weather" },
             },
+            -- The hub shows this instead of its own mirror, so the row reads the
+            -- live mode (a restored save, a console change) and not the default.
+            read = function(key)
+                if key == "weatherMode" then
+                    return self.weatherMode
+                end
+            end,
             onChange = function(key, value)
                 if key == "weatherMode" then
                     -- The hub only reaches here on the server for an adminOnly
@@ -1415,10 +1429,12 @@ function WeatherGuard:_bindBedrock()
                 end
             end,
         })
-        bound = true
+        self.settingsHubBound = true
     end
 
-    if bound then
+    -- Done only when every service is present and bound; until then update()
+    -- retries the missing ones.
+    if self.ledgerBound and self.networkSyncBound and self.settingsHubBound then
         self.bedrockBound = true
     end
 end
